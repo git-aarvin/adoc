@@ -1,0 +1,1494 @@
+namespace adoc
+const MAX_DEPTH: u64 = 24
+const MAX_EXPANDED: u64 = 4_194_304
+const MAX_LABEL: u64 = 4096
+const MAX_NAME: u64 = 128
+struct Ref {
+	at: u64
+	id: Vec<u8>
+}
+struct Doc {
+	out: std.bytes.Bytes
+	toc: std.bytes.Bytes
+	notes: std.bytes.Bytes
+	attrs: Map<Vec<u8>, Vec<u8>>
+	titles: Map<Vec<u8>, Vec<u8>>
+	seen: Map<Vec<u8>, u64>
+	refs: Vec<Ref>
+	footnotes: u64
+	in_note: bool
+	p_end: u64
+	budget: u64
+}
+@derive(Copy)
+struct Meta {
+	id_lo: u64
+	id_hi: u64
+	lo: u64
+	hi: u64
+	title_lo: u64
+	title_hi: u64
+}
+fn no_meta() -> Meta {
+	Meta { id_lo: 0, id_hi: 0, lo: 0, hi: 0, title_lo: 0, title_hi: 0 }
+}
+@inline
+fn is_word(c: u8) -> bool {
+	(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 127
+}
+@inline
+fn is_space(c: u8) -> bool {
+	c == ' ' || c == '\n' || c == '\t'
+}
+@inline
+fn at(s: [u8], i: u64) -> u8 {
+	if i < s.len() { s[i] } else { 0 }
+}
+fn has(s: [u8], i: u64, lit: str) -> bool {
+	let n = lit.len()
+	if i + n > s.len() { return false }
+	for k in 0..n {
+		if s[i + k] != lit.byte(k) { return false }
+	}
+	true
+}
+fn is(s: [u8], lit: str) -> bool {
+	s.len() == lit.len() && has(s, 0, lit)
+}
+fn find(s: [u8], from: u64, c: u8) -> u64 {
+	if from >= s.len() { return s.len() }
+	std.bytes.find_byte(s, from, s.len(), c)
+}
+fn find_near(s: [u8], from: u64, c: u8, max: u64) -> u64 {
+	if from >= s.len() { return s.len() }
+	let stop = std.num.min(s.len(), from + max)
+	let j = std.bytes.find_byte(s, from, stop, c)
+	if j < stop { j } else { s.len() }
+}
+fn trim_start(s: [u8], lo: u64, hi: u64) -> u64 {
+	let i = lo
+	while i < hi && is_space(s[i]) { i += 1 }
+	i
+}
+fn trim_end(s: [u8], lo: u64, hi: u64) -> u64 {
+	let i = hi
+	while i > lo && is_space(s[i - 1]) { i -= 1 }
+	i
+}
+fn eol(s: [u8], pos: u64, hi: u64) -> u64 {
+	trim_end(s, pos, std.bytes.find_byte(s, pos, hi, '\n'))
+}
+fn next_line(s: [u8], pos: u64, hi: u64) -> u64 {
+	let n = std.bytes.find_byte(s, pos, hi, '\n')
+	if n < hi { n + 1 } else { hi }
+}
+fn escape(mut out: std.bytes.Bytes, s: [u8]) {
+	let run: u64 = 0
+	for i in 0..s.len() {
+		let c = s[i]
+		if c == '<' || c == '>' || c == '&' || c == '"' {
+			out.push_bytes(s[run..i])
+			if c == '<' { out.push_str("&lt;") }
+			else if c == '>' { out.push_str("&gt;") }
+			else if c == '&' { out.push_str("&amp;") }
+			else { out.push_str("&quot;") }
+			run = i + 1
+		}
+	}
+	out.push_bytes(s[run..])
+}
+fn safe_url(u: [u8]) -> bool {
+	let low: Vec<u8> = []
+	for i in 0..u.len() {
+		let c = u[i]
+		if c == ':' {
+			let v: [u8] = low
+			return !(is(v, "javascript") || is(v, "vbscript") || is(v, "data"))
+		}
+		if c == '/' || c == '?' || c == '#' { return true }
+		if c > ' ' {
+			low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+		}
+	}
+	true
+}
+fn href(mut d: Doc, url: [u8]) {
+	if safe_url(url) { escape(mut d.out, url) } else { d.out.push_byte('#') }
+}
+fn expand(mut d: Doc, s: [u8]) -> Vec<u8> {
+	let r: Vec<u8> = Vec.with_capacity<u8>(s.len())
+	let i: u64 = 0
+	while i < s.len() {
+		let c = s[i]
+		if c == '\\' && at(s, i + 1) == '{' {
+			r.push('{')
+			i += 2
+			continue
+		}
+		if c == '{' {
+			let j = find_near(s, i + 1, '}', MAX_NAME)
+			if j < s.len() {
+				let key = s[i + 1..j]
+				if d.attrs.get_view(key.to_vec()) is .Some(v) {
+					if v.len() <= d.budget {
+						d.budget -= v.len()
+						r.push_bytes(v.view_of())
+						i = j + 1
+						continue
+					}
+				}
+				if is(key, "empty") { i = j + 1; continue }
+				if is(key, "sp") { r.push(' '); i = j + 1; continue }
+				if is(key, "nbsp") { r.push(0xC2); r.push(0xA0); i = j + 1; continue }
+			}
+		}
+		r.push(c)
+		i += 1
+	}
+	r
+}
+fn attr_entry(mut d: Doc, s: [u8]) -> bool {
+	if at(s, 0) != ':' { return false }
+	let j = find(s, 1, ':')
+	if j >= s.len() || j == 1 || (j + 1 < s.len() && s[j + 1] != ' ') { return false }
+	if !(is_word(s[1]) || s[1] == '!') { return false }
+	let name = s[1..j]
+	if name[name.len() - 1] == '!' {
+		let _ = d.attrs.remove(name[..name.len() - 1].to_vec())
+	} else if name[0] == '!' {
+		let _ = d.attrs.remove(name[1..].to_vec())
+	} else {
+		let v = trim_start(s, j + 1, s.len())
+		let value = expand(mut d, s[v..])
+		d.attrs.insert(name.to_vec(), move value)
+	}
+	true
+}
+fn has_attr(d: Doc, name: str) -> bool {
+	d.attrs.contains(std.bytes.of_str(name))
+}
+fn text(mut d: Doc, s: [u8]) {
+	if find(s, 0, '{') < s.len() {
+		let e = expand(mut d, s)
+		inline(mut d, e, 0)
+	} else {
+		inline(mut d, s, 0)
+	}
+}
+fn tag_of(c: u8) -> str {
+	match c {
+		'*' => "strong",
+		'_' => "em",
+		'`' => "code",
+		'#' => "mark",
+		'^' => "sup",
+		_ => "sub",
+	}
+}
+fn open(mut d: Doc, tag: str) {
+	d.out.push_byte('<')
+	d.out.push_str(tag)
+	d.out.push_byte('>')
+}
+fn close(mut d: Doc, tag: str) {
+	d.out.push_str("</")
+	d.out.push_str(tag)
+	d.out.push_byte('>')
+}
+fn closer(s: [u8], from: u64, c: u8, double: bool) -> u64 {
+	if c == '^' || c == '~' {
+		let k = from
+		while k < s.len() && s[k] != c && !is_space(s[k]) { k += 1 }
+		return if k > from && at(s, k) == c { k } else { s.len() }
+	}
+	let j = find(s, from, c)
+	while j < s.len() {
+		if double {
+			if at(s, j + 1) == c && j > from { return j }
+		} else if j > from && !is_space(s[j - 1]) && !is_word(at(s, j + 1)) && s[j - 1] != '\\' {
+			return j
+		}
+		j = find(s, j + 1, c)
+	}
+	s.len()
+}
+const LOW: [u8; 32] = [16, 0, 0, 2, 0, 0, 2, 2, 2, 0, 7, 10, 12, 6, 46, 8, 16, 0, 0, 2, 0, 0, 2, 2, 2, 0, 7, 10, 12, 6, 46, 8]
+const HIGH: [u8; 32] = [1, 0, 2, 4, 0, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 0, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+@inline
+fn next_mark(s: [u8], from: u64) -> u64 {
+	let low = std.simd.u8x32.from_array(LOW)
+	let high = std.simd.u8x32.from_array(HIGH)
+	let nibble = std.simd.u8x32.splat(15)
+	let zero = std.simd.u8x32.splat(0)
+	let i = from
+	while i < s.len() {
+		let v = std.simd.u8x32.load_tail(s, i, 0x61)
+		let a = std.simd.u8x32.swizzle(low, v & nibble)
+		let b = std.simd.u8x32.swizzle(high, (v >> 4) & nibble)
+		let hits = ((a & b) != zero).bitmask()
+		if hits != 0 { return i + hits.trailing_zeros().to_u64() }
+		i += 32
+	}
+	s.len()
+}
+fn inline(mut d: Doc, s: [u8], depth: u64) {
+	if depth > MAX_DEPTH {
+		escape(mut d.out, s)
+		return
+	}
+	let n = s.len()
+	let run: u64 = 0
+	let i: u64 = 0
+	let dead: u64 = 0
+	while i < n {
+		i = next_mark(s, i)
+		if i >= n { break }
+		let c = s[i]
+		match c {
+			'<' | '>' | '&' => {
+				d.out.push_bytes(s[run..i])
+				let used: u64 = 1
+				if c == '<' && at(s, i + 1) == '<' && dead & 1 == 0 {
+					let e = close_pair(s, i + 2, '>')
+					if e < n {
+						xref(mut d, s[i + 2..e], depth)
+						used = e + 2 - i
+					} else {
+						dead |= 1
+						d.out.push_str("&lt;")
+					}
+				} else if c == '<' && (at(s, i + 1) == '-' || at(s, i + 1) == '=') {
+					d.out.push_str(if at(s, i + 1) == '-' { "←" } else { "⇐" })
+					used = 2
+				} else if c == '<' {
+					d.out.push_str("&lt;")
+				} else if c == '>' {
+					d.out.push_str("&gt;")
+				} else {
+					d.out.push_str("&amp;")
+				}
+				i += used
+				run = i
+			}
+			'*' | '_' | '`' | '#' | '^' | '~' => {
+				let double = at(s, i + 1) == c && c != '^' && c != '~'
+				let width: u64 = if double { 2 } else { 1 }
+				let constrained = !double && c != '^' && c != '~'
+				let bit: u64 = match c { '*' => 2, '_' => 8, '`' => 32, '#' => 128, '^' => 512, _ => 2048 }
+				if double { bit = bit << 1 }
+				let may = !constrained || ((i == 0 || !is_word(s[i - 1])) && i + 1 < n && !is_space(s[i + 1]))
+				if may && dead & bit == 0 {
+					let e = closer(s, i + width, c, double)
+					if e < n {
+						d.out.push_bytes(s[run..i])
+						open(mut d, tag_of(c))
+						inline(mut d, s[i + width..e], depth + 1)
+						close(mut d, tag_of(c))
+						i = e + width
+						run = i
+						continue
+					}
+					if c != '^' && c != '~' { dead |= bit }
+				}
+				i += width
+			}
+			'+' => {
+				let w: u64 = if has(s, i, "+++") { 3 } else if has(s, i, "++") { 2 } else { 1 }
+				let bit: u64 = 4096 << w
+				let may = w > 1 || ((i == 0 || !is_word(s[i - 1])) && i + 1 < n && !is_space(s[i + 1]))
+				let e: u64 = n
+				if may && dead & bit == 0 {
+					let from = i + w
+					let j = find(s, from, '+')
+					while j < n {
+						if w == 1 {
+							if j > from && !is_space(s[j - 1]) && !is_word(at(s, j + 1)) { break }
+						} else if has(s, j, if w == 3 { "+++" } else { "++" }) {
+							break
+						}
+						j = find(s, j + 1, '+')
+					}
+					e = j
+					if e >= n { dead |= bit }
+				}
+				if e < n {
+					d.out.push_bytes(s[run..i])
+					if w == 3 { d.out.push_bytes(s[i + w..e]) } else { escape(mut d.out, s[i + w..e]) }
+					i = e + w
+					run = i
+				} else {
+					i += w
+				}
+			}
+			'\\' => {
+				let next = at(s, i + 1)
+				if next == '<' || next == '&' || next == '>' {
+					d.out.push_bytes(s[run..i])
+					i += 1
+					run = i
+					escape(mut d.out, s[i..i + 1])
+					i += 1
+					run = i
+				} else if next != 0 && !is_word(next) && !is_space(next) {
+					d.out.push_bytes(s[run..i])
+					run = i + 1
+					i += 2
+					if at(s, i) == next { i += 1 }
+				} else if has(s, i + 1, "http") || has(s, i + 1, "link:") {
+					d.out.push_bytes(s[run..i])
+					run = i + 1
+					i = find(s, i + 1, ':') + 1
+				} else {
+					i += 1
+				}
+			}
+			':' => {
+				let used = macro_at(mut d, s, run, i, depth)
+				if used > i {
+					i = used
+					run = i
+				} else {
+					i += 1
+				}
+			}
+			'[' => {
+				if at(s, i + 1) == '[' && dead & 65536 == 0 {
+					let e = close_pair(s, i + 2, ']')
+					if e < n {
+						d.out.push_bytes(s[run..i])
+						d.out.push_str("<a id=\"")
+						escape(mut d.out, s[i + 2..e])
+						d.out.push_str("\"></a>")
+						i = e + 2
+						run = i
+						continue
+					}
+					dead |= 65536
+				}
+				if at(s, i + 1) == '.' && dead & 131072 == 0 {
+					let e = find_near(s, i + 2, ']', MAX_NAME)
+					if at(s, e + 1) == '#' {
+						let f = closer(s, e + 2, '#', false)
+						if f < n {
+							d.out.push_bytes(s[run..i])
+							d.out.push_str("<span class=\"")
+							escape(mut d.out, s[i + 2..e])
+							d.out.push_str("\">")
+							inline(mut d, s[e + 2..f], depth + 1)
+							d.out.push_str("</span>")
+							i = f + 1
+							run = i
+							continue
+						}
+					}
+				}
+				i += 1
+			}
+			'\n' => {
+				if i >= 2 && s[i - 1] == '+' && s[i - 2] == ' ' && i - 2 >= run {
+					d.out.push_bytes(s[run..i - 2])
+					d.out.push_str("<br>")
+					run = i
+				}
+				i += 1
+			}
+			'\'' => {
+				if i > 0 && is_word(s[i - 1]) && is_word(at(s, i + 1)) {
+					d.out.push_bytes(s[run..i])
+					d.out.push_str("’")
+					run = i + 1
+				}
+				i += 1
+			}
+			'-' | '.' | '=' | '(' => {
+				let rep = ""
+				let used: u64 = 0
+				if c == '-' && at(s, i + 1) == '>' { rep = "→"; used = 2 }
+				else if c == '=' && at(s, i + 1) == '>' { rep = "⇒"; used = 2 }
+				else if c == '-' && at(s, i + 1) == '-' && at(s, i + 2) != '-' && (i == 0 || s[i - 1] != '-') { rep = "—"; used = 2 }
+				else if c == '.' && has(s, i, "...") { rep = "…"; used = 3 }
+				else if c == '(' && has(s, i, "(C)") { rep = "©"; used = 3 }
+				else if c == '(' && has(s, i, "(R)") { rep = "®"; used = 3 }
+				else if c == '(' && has(s, i, "(TM)") { rep = "™"; used = 4 }
+				if used > 0 {
+					d.out.push_bytes(s[run..i])
+					d.out.push_str(rep)
+					i += used
+					run = i
+				} else {
+					i += 1
+				}
+			}
+			_ => i += 1,
+		}
+	}
+	if run < n { d.out.push_bytes(s[run..]) }
+}
+fn close_pair(s: [u8], from: u64, c: u8) -> u64 {
+	let j = find(s, from, c)
+	while j < s.len() {
+		if at(s, j + 1) == c { return j }
+		j = find(s, j + 1, c)
+	}
+	s.len()
+}
+fn link(mut d: Doc, url: [u8], label: [u8], depth: u64) {
+	d.out.push_str("<a href=\"")
+	href(mut d, url)
+	d.out.push_byte('"')
+	let end = label.len()
+	if end > 0 && label[end - 1] == '^' {
+		end -= 1
+		d.out.push_str(" target=_blank rel=noopener")
+	}
+	d.out.push_byte('>')
+	if end == 0 { escape(mut d.out, url) } else { inline(mut d, label[..end], depth + 1) }
+	d.out.push_str("</a>")
+}
+fn xref(mut d: Doc, body: [u8], depth: u64) {
+	let comma = find(body, 0, ',')
+	let target = body[..comma]
+	if at(target, 0) == '#' { target = target[1..] }
+	d.out.push_str("<a href=\"#")
+	escape(mut d.out, target)
+	d.out.push_str("\">")
+	if comma < body.len() {
+		let t = trim_start(body, comma + 1, body.len())
+		inline(mut d, body[t..], depth + 1)
+	} else if d.in_note {
+		escape(mut d.out, target)
+	} else {
+		d.refs.push(Ref { at: d.out.len(), id: target.to_vec() })
+	}
+	d.out.push_str("</a>")
+}
+fn macro_at(mut d: Doc, s: [u8], run: u64, colon: u64, depth: u64) -> u64 {
+	let b = colon
+	while b > run && s[b - 1] >= 'a' && s[b - 1] <= 'z' { b -= 1 }
+	if b == colon { return 0 }
+	let name = s[b..colon]
+	let url = is(name, "https") || is(name, "http") || is(name, "ftp") || is(name, "irc")
+	if url {
+		if !has(s, colon, "://") { return 0 }
+		let e = colon + 3
+		while e < s.len() && e - colon < MAX_LABEL && !is_space(s[e]) && s[e] != '[' && s[e] != '<' && s[e] != '"' { e += 1 }
+		if at(s, e) == '[' {
+			let r = find_near(s, e + 1, ']', MAX_LABEL)
+			if r < s.len() {
+				d.out.push_bytes(s[run..b])
+				link(mut d, s[b..e], s[e + 1..r], depth)
+				return r + 1
+			}
+		}
+		while e > colon + 3 && (s[e - 1] == '.' || s[e - 1] == ',' || s[e - 1] == ')' || s[e - 1] == ';' || s[e - 1] == ':' || s[e - 1] == '!' || s[e - 1] == '?') { e -= 1 }
+		if e == colon + 3 { return 0 }
+		let stop = b
+		if b > run && s[b - 1] == '<' && at(s, e) == '>' { stop = b - 1 }
+		d.out.push_bytes(s[run..stop])
+		link(mut d, s[b..e], s[b..b], depth)
+		return e
+	}
+	let is_link = is(name, "link")
+	let is_image = is(name, "image")
+	let is_xref = is(name, "xref")
+	let is_mail = is(name, "mailto")
+	let is_note = is(name, "footnote")
+	if !(is_link || is_image || is_xref || is_mail || is_note) { return 0 }
+	let l = colon + 1
+	while l < s.len() && l - colon < MAX_LABEL && s[l] != '[' && !is_space(s[l]) { l += 1 }
+	if at(s, l) != '[' { return 0 }
+	let r = l + 1
+	let level: u64 = 0
+	while r < s.len() && r - l < MAX_LABEL {
+		if s[r] == '[' { level += 1 }
+		else if s[r] == ']' {
+			if level == 0 { break }
+			level -= 1
+		}
+		r += 1
+	}
+	if r >= s.len() || s[r] != ']' { return 0 }
+	let target = s[colon + 1..l]
+	let label = s[l + 1..r]
+	d.out.push_bytes(s[run..b])
+	if is_link {
+		link(mut d, target, label, depth)
+	} else if is_mail {
+		d.out.push_str("<a href=\"mailto:")
+		escape(mut d.out, target)
+		d.out.push_str("\">")
+		if label.is_empty() { escape(mut d.out, target) } else { inline(mut d, label, depth + 1) }
+		d.out.push_str("</a>")
+	} else if is_image {
+		image(mut d, target, label)
+	} else if is_xref {
+		let t = target
+		if at(t, 0) == '#' { t = t[1..] }
+		d.out.push_str("<a href=\"")
+		let hash = find(t, 0, '#')
+		let dot = hash
+		if dot >= 5 && has(t, dot - 5, ".adoc") {
+			href(mut d, t[..dot - 5])
+			d.out.push_str(".html")
+			escape(mut d.out, t[hash..])
+		} else {
+			d.out.push_byte('#')
+			escape(mut d.out, t)
+		}
+		d.out.push_str("\">")
+		if !label.is_empty() {
+			inline(mut d, label, depth + 1)
+		} else if d.in_note || hash < t.len() {
+			escape(mut d.out, t)
+		} else {
+			d.refs.push(Ref { at: d.out.len(), id: t.to_vec() })
+		}
+		d.out.push_str("</a>")
+	} else {
+		footnote(mut d, label, depth)
+	}
+	r + 1
+}
+fn footnote(mut d: Doc, label: [u8], depth: u64) {
+	if d.in_note { return }
+	d.footnotes += 1
+	let k = d.footnotes
+	let start = d.out.len()
+	d.out.push_str("<p id=_fn")
+	d.out.push_u64(k)
+	d.out.push_str("><a href=#_fr")
+	d.out.push_u64(k)
+	d.out.push_byte('>')
+	d.out.push_u64(k)
+	d.out.push_str("</a>. ")
+	d.in_note = true
+	inline(mut d, label, depth + 1)
+	d.in_note = false
+	d.notes.push_bytes(d.out.view_range(start, d.out.len()))
+	d.out.truncate(start)
+	d.out.push_str("<sup id=_fr")
+	d.out.push_u64(k)
+	d.out.push_str("><a href=#_fn")
+	d.out.push_u64(k)
+	d.out.push_str(">[")
+	d.out.push_u64(k)
+	d.out.push_str("]</a></sup>")
+}
+fn image(mut d: Doc, target: [u8], args: [u8]) {
+	d.out.push_str("<img src=\"")
+	if d.attrs.get_view(std.bytes.of_str("imagesdir")) is .Some(dir) {
+		if find(target, 0, ':') >= target.len() && at(target, 0) != '/' && !dir.is_empty() {
+			escape(mut d.out, dir.view_of())
+			if dir[dir.len() - 1] != '/' { d.out.push_byte('/') }
+		}
+	}
+	href(mut d, target)
+	d.out.push_str("\" alt=\"")
+	let c1 = find(args, 0, ',')
+	if c1 > 0 {
+		escape(mut d.out, args[..c1])
+	} else {
+		let a = target.len()
+		while a > 0 && target[a - 1] != '/' { a -= 1 }
+		let z = a
+		while z < target.len() && target[z] != '.' { z += 1 }
+		escape(mut d.out, target[a..z])
+	}
+	d.out.push_byte('"')
+	if c1 < args.len() {
+		let c2 = find(args, c1 + 1, ',')
+		dimension(mut d, " width=\"", args[c1 + 1..c2])
+		if c2 < args.len() { dimension(mut d, " height=\"", args[c2 + 1..]) }
+	}
+	d.out.push_byte('>')
+}
+fn dimension(mut d: Doc, name: str, v: [u8]) {
+	let a = trim_start(v, 0, v.len())
+	let b = trim_end(v, a, v.len())
+	if a == b { return }
+	d.out.push_str(name)
+	escape(mut d.out, v[a..b])
+	d.out.push_byte('"')
+}
+fn field(s: [u8], m: Meta, n: u64) -> (u64, u64) {
+	if m.lo == m.hi { return (0, 0) }
+	let i = m.lo
+	let k: u64 = 0
+	while i <= m.hi && k <= n {
+		let start = i
+		let quoted = false
+		while i < m.hi && (quoted || s[i] != ',') {
+			if s[i] == '"' { quoted = !quoted }
+			i += 1
+		}
+		if k == n {
+			let a = trim_start(s, start, i)
+			return (a, trim_end(s, a, i))
+		}
+		k += 1
+		i += 1
+	}
+	(0, 0)
+}
+fn named(s: [u8], m: Meta, key: str) -> (u64, u64) {
+	loop (n: u64 = 0) {
+		let (a, b) = field(s, m, n)
+		if b == 0 || n >= 32 { break (0, 0) }
+		if has(s[..b], a, key) && at(s, a + key.len()) == '=' {
+			let v = a + key.len() + 1
+			if v + 1 < b && s[v] == '"' && s[b - 1] == '"' { break (v + 1, b - 1) }
+			break (v, b)
+		}
+		continue(n + 1)
+	}
+}
+fn style(s: [u8], m: Meta) -> (u64, u64) {
+	let (a, b) = field(s, m, 0)
+	let e = a
+	while e < b && s[e] != '#' && s[e] != '.' && s[e] != '%' && s[e] != '=' { e += 1 }
+	if e < b && s[e] == '=' { return (0, 0) }
+	(a, e)
+}
+fn option(s: [u8], m: Meta, name: str) -> bool {
+	let (a, b) = field(s, m, 0)
+	for i in a..b {
+		if s[i] == '%' && has(s[..b], i + 1, name) { return true }
+	}
+	let (x, y) = named(s, m, "options")
+	let (p, q) = named(s, m, "opts")
+	if q > p { x = p; y = q }
+	for i in x..y {
+		if has(s[..y], i, name) { return true }
+	}
+	false
+}
+fn meta_line(s: [u8], lo: u64, hi: u64, mut m: Meta) {
+	if s[lo + 1] == '[' {
+		let e = std.bytes.find_byte(s, lo + 2, hi - 2, ',')
+		m.id_lo = lo + 2
+		m.id_hi = e
+		return
+	}
+	m.lo = lo + 1
+	m.hi = hi - 1
+	let (a, b) = field(s, m, 0)
+	for i in a..b {
+		if s[i] == '=' { break }
+		if s[i] == '#' {
+			let e = i + 1
+			while e < b && s[e] != '.' && s[e] != '%' { e += 1 }
+			m.id_lo = i + 1
+			m.id_hi = e
+			break
+		}
+	}
+	let (x, y) = named(s, m, "id")
+	if y > x { m.id_lo = x; m.id_hi = y }
+}
+fn class_of(mut out: std.bytes.Bytes, s: [u8], m: Meta, first: str) {
+	let (a, b) = field(s, m, 0)
+	let (x, y) = named(s, m, "role")
+	let any = y > x
+	for i in a..b {
+		if s[i] == '.' { any = true }
+	}
+	if first.is_empty() && !any { return }
+	out.push_str(" class=\"")
+	out.push_str(first)
+	let space = !first.is_empty()
+	let i = a
+	while i < b {
+		if s[i] == '.' {
+			let e = i + 1
+			while e < b && s[e] != '.' && s[e] != '#' && s[e] != '%' { e += 1 }
+			if space { out.push_byte(' ') }
+			escape(mut out, s[i + 1..e])
+			space = true
+			i = e
+		} else {
+			i += 1
+		}
+	}
+	if y > x {
+		if space { out.push_byte(' ') }
+		escape(mut out, s[x..y])
+	}
+	out.push_byte('"')
+}
+fn start(mut d: Doc, tag: str, s: [u8], m: Meta, class: str) {
+	d.out.push_byte('<')
+	d.out.push_str(tag)
+	if m.id_hi > m.id_lo {
+		d.out.push_str(" id=\"")
+		escape(mut d.out, s[m.id_lo..m.id_hi])
+		d.out.push_byte('"')
+	}
+	class_of(mut d.out, s, m, class)
+	d.out.push_byte('>')
+}
+fn title(mut d: Doc, s: [u8], m: Meta) {
+	if m.title_hi > m.title_lo {
+		d.out.push_str("<div class=title>")
+		text(mut d, s[m.title_lo..m.title_hi])
+		d.out.push_str("</div>")
+	}
+}
+fn heading(s: [u8], lo: u64, hi: u64) -> (u64, u64) {
+	let i = lo
+	while i < hi && s[i] == '=' { i += 1 }
+	let level = i - lo
+	if level == 0 || level > 6 || i >= hi || s[i] != ' ' { return (0, 0) }
+	(level, trim_start(s, i, hi))
+}
+fn slug(html: [u8]) -> Vec<u8> {
+	let r: Vec<u8> = ['_']
+	let i: u64 = 0
+	while i < html.len() {
+		let c = html[i]
+		if c == '<' {
+			i = find(html, i, '>') + 1
+			continue
+		}
+		if c == '&' {
+			i = find(html, i, ';') + 1
+			continue
+		}
+		if is_word(c) {
+			r.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+		} else if (c == ' ' || c == '-' || c == '.' || c == '\n') && r[r.len() - 1] != '_' {
+			r.push('_')
+		}
+		i += 1
+	}
+	while r.len() > 1 && r[r.len() - 1] == '_' { let _ = r.pop() ?? 0 }
+	r
+}
+fn section(mut d: Doc, s: [u8], m: Meta, level: u64, lo: u64, hi: u64) {
+	let tag = match level { 1 => "h1", 2 => "h2", 3 => "h3", 4 => "h4", 5 => "h5", _ => "h6" }
+	let before = d.out.len()
+	text(mut d, s[lo..hi])
+	let html = d.out.view_range(before, d.out.len()).to_vec()
+	let pending: u64 = 0
+	while pending < d.refs.len() && d.refs[d.refs.len() - 1 - pending].at >= before { pending += 1 }
+	for _ in 0..pending { let _ = d.refs.pop() ?? Ref { at: 0, id: [] } }
+	d.out.truncate(before)
+	let id: Vec<u8> = []
+	if m.id_hi > m.id_lo {
+		id = s[m.id_lo..m.id_hi].to_vec()
+	} else {
+		id = slug(html)
+		let count = d.seen.lookup(id) ?? 0
+		d.seen.insert(id.clone(), count + 1)
+		if count > 0 {
+			id.push('_')
+			let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+			digits.push_u64(count + 1)
+			id.push_bytes(digits.view_of())
+		}
+	}
+	d.out.push_byte('<')
+	d.out.push_str(tag)
+	d.out.push_str(" id=\"")
+	escape(mut d.out, id)
+	d.out.push_byte('"')
+	class_of(mut d.out, s, m, "")
+	d.out.push_byte('>')
+	d.out.push_bytes(html)
+	close(mut d, tag)
+	if level >= 2 && level <= 3 && has_attr(d, "toc") {
+		d.toc.push_str(if level == 2 { "<li><a href=\"#" } else { "<li class=s><a href=\"#" })
+		escape(mut d.toc, id)
+		d.toc.push_str("\">")
+		d.toc.push_bytes(html)
+		d.toc.push_str("</a>")
+	}
+	d.titles.insert(move id, move html)
+}
+fn fence(s: [u8], lo: u64, hi: u64) -> u8 {
+	let n = hi - lo
+	if n < 2 { return 0 }
+	let c = s[lo]
+	if c == '|' { return if n >= 4 && has(s[..hi], lo, "|===") { '|' } else { 0 } }
+	if c == '`' { return if has(s[..hi], lo, "```") { '`' } else { 0 } }
+	if !(c == '-' || c == '.' || c == '=' || c == '*' || c == '_' || c == '+' || c == '/') { return 0 }
+	if n == 2 { return if c == '-' && s[lo + 1] == '-' { 'o' } else { 0 } }
+	if n < 4 { return 0 }
+	for i in lo + 1..hi {
+		if s[i] != c { return 0 }
+	}
+	c
+}
+fn fence_end(s: [u8], lo: u64, e: u64, from: u64, hi: u64) -> (u64, u64) {
+	let open = s[lo..e]
+	let n: u64 = if open[0] == '`' { 3 } else { open.len() }
+	let p = from
+	while p < hi {
+		let q = eol(s, p, hi)
+		if q - p == n {
+			let same = for k in 0..n {
+				if s[p + k] != open[k] { break false }
+			} else { true }
+			if same { return (p, next_line(s, p, hi)) }
+		}
+		p = next_line(s, p, hi)
+	}
+	(hi, hi)
+}
+fn verbatim(mut d: Doc, s: [u8]) {
+	let n = s.len()
+	let p: u64 = 0
+	let auto: u64 = 0
+	while p < n {
+		let e = find(s, p, '\n')
+		let q = e
+		let marks: Vec<u64> = []
+		while q >= p + 3 && s[q - 1] == '>' {
+			let a = q - 2
+			while a > p && ((s[a] >= '0' && s[a] <= '9') || s[a] == '.') { a -= 1 }
+			if s[a] != '<' || a == q - 2 { break }
+			marks.push(a)
+			q = trim_end(s, p, a)
+		}
+		escape(mut d.out, s[p..q])
+		let k = marks.len()
+		while k > 0 {
+			k -= 1
+			let a = marks[k]
+			d.out.push_str(" <b class=co>")
+			if s[a + 1] == '.' {
+				auto += 1
+				d.out.push_u64(auto)
+			} else {
+				d.out.push_bytes(s[a + 1..find(s, a, '>')])
+			}
+			d.out.push_str("</b>")
+		}
+		if e < n { d.out.push_byte('\n') }
+		p = e + 1
+	}
+}
+fn listing(mut d: Doc, s: [u8], m: Meta, lo: u64, hi: u64, lang_lo: u64, lang_hi: u64) {
+	title(mut d, s, m)
+	start(mut d, "pre", s, m, "")
+	if lang_hi > lang_lo {
+		d.out.push_str("<code class=\"language-")
+		escape(mut d.out, s[lang_lo..lang_hi])
+		d.out.push_str("\">")
+	}
+	if lang_hi == lang_lo && at(s, lo) == '\n' { d.out.push_byte('\n') }
+	let end = hi
+	if end > lo && s[end - 1] == '\n' { end -= 1 }
+	verbatim(mut d, s[lo..end])
+	if lang_hi > lang_lo { d.out.push_str("</code>") }
+	d.out.push_str("</pre>")
+}
+fn raw(mut d: Doc, s: [u8]) {
+	if d.p_end == d.out.len() { d.out.push_str("</p>") }
+	d.out.push_bytes(s)
+}
+fn admonition_label(s: [u8]) -> (str, str) {
+	if is(s, "NOTE") { ("note", "Note") }
+	else if is(s, "TIP") { ("tip", "Tip") }
+	else if is(s, "IMPORTANT") { ("important", "Important") }
+	else if is(s, "WARNING") { ("warning", "Warning") }
+	else if is(s, "CAUTION") { ("caution", "Caution") }
+	else { ("", "") }
+}
+fn admonition_open(mut d: Doc, s: [u8], m: Meta, class: str, label: str) {
+	start(mut d, "aside", s, m, class)
+	d.out.push_str("<b>")
+	d.out.push_str(label)
+	d.out.push_str("</b>")
+	title(mut d, s, m)
+}
+fn attribution(mut d: Doc, s: [u8], m: Meta) {
+	let (a, b) = field(s, m, 1)
+	let (x, y) = field(s, m, 2)
+	if b == a && y == x { return }
+	d.out.push_str("<footer>— ")
+	text(mut d, s[a..b])
+	if y > x {
+		d.out.push_str(", <cite>")
+		text(mut d, s[x..y])
+		d.out.push_str("</cite>")
+	}
+	d.out.push_str("</footer>")
+}
+fn delimited(mut d: Doc, s: [u8], m: Meta, kind: u8, lo: u64, e: u64, hi: u64, depth: u64) -> u64 {
+	let from = next_line(s, lo, hi)
+	let (end, after) = fence_end(s, lo, e, from, hi)
+	let (a, b) = style(s, m)
+	let name = s[a..b]
+	match kind {
+		'/' => {}
+		'|' => table(mut d, s, m, from, end),
+		'+' => raw(mut d, s[from..end]),
+		'-' | '`' => {
+			let (x, y) = if kind == '`' {
+				(trim_start(s, lo + 3, e), e)
+			} else if is(name, "source") || (name.is_empty() && m.hi > m.lo) {
+				field(s, m, 1)
+			} else {
+				(0u64, 0u64)
+			}
+			listing(mut d, s, m, from, end, x, y)
+		}
+		'.' => listing(mut d, s, m, from, end, 0, 0),
+		_ => {
+			let (class, label) = admonition_label(name)
+			if !class.is_empty() {
+				admonition_open(mut d, s, m, class, label)
+				blocks(mut d, s, from, end, depth + 1)
+				d.out.push_str("</aside>")
+			} else if kind == '_' || is(name, "quote") || is(name, "verse") {
+				title(mut d, s, m)
+				start(mut d, "blockquote", s, m, "")
+				if is(name, "verse") {
+					d.out.push_str("<pre>")
+					text(mut d, s[from..trim_end(s, from, end)])
+					d.out.push_str("</pre>")
+				} else {
+					blocks(mut d, s, from, end, depth + 1)
+				}
+				attribution(mut d, s, m)
+				d.out.push_str("</blockquote>")
+			} else if kind == '=' && option(s, m, "collapsible") {
+				start(mut d, "details", s, m, "")
+				d.out.push_str("<summary>")
+				if m.title_hi > m.title_lo { text(mut d, s[m.title_lo..m.title_hi]) } else { d.out.push_str("Details") }
+				d.out.push_str("</summary>")
+				blocks(mut d, s, from, end, depth + 1)
+				d.out.push_str("</details>")
+			} else {
+				title(mut d, s, m)
+				let tag = if kind == '*' { "aside" } else { "div" }
+				start(mut d, tag, s, m, if kind == '=' { "example" } else { "" })
+				blocks(mut d, s, from, end, depth + 1)
+				close(mut d, tag)
+			}
+		}
+	}
+	after
+}
+fn columns(s: [u8], m: Meta) -> u64 {
+	let (a, b) = named(s, m, "cols")
+	if b == a { return 0 }
+	let i = a
+	let num: u64 = 0
+	while i < b && s[i] >= '0' && s[i] <= '9' && num < 10000 {
+		num = num * 10 + (s[i] - '0').to_u64()
+		i += 1
+	}
+	if num > 0 && (i == b || (s[i] == '*' && i + 1 == b)) { return num }
+	let n: u64 = 1
+	for k in a..b {
+		if s[k] == ',' || s[k] == ';' { n += 1 }
+	}
+	n
+}
+fn table(mut d: Doc, s: [u8], m: Meta, lo: u64, hi: u64) {
+	let cells: Vec<(u64, u64)> = []
+	let first_line: u64 = 0
+	let first = trim_start(s, lo, hi)
+	let first_end = std.bytes.find_byte(s, first, hi, '\n')
+	let i = first
+	let from: u64 = 0
+	while i < hi {
+		i = std.bytes.find_byte(s, i, hi, '|')
+		if i >= hi { break }
+		if i > lo && s[i - 1] == '\\' { i += 1; continue }
+		if from > 0 {
+			let a = trim_start(s, from, i)
+			cells.push((a, trim_end(s, a, i)))
+		}
+		if i < first_end { first_line += 1 }
+		i += 1
+		from = i
+	}
+	if from > 0 {
+		let a = trim_start(s, from, hi)
+		cells.push((a, trim_end(s, a, hi)))
+	}
+	let cols = columns(s, m)
+	if cols == 0 { cols = first_line }
+	if cols == 0 { cols = 1 }
+	let blank_after = first_end + 1 < hi && eol(s, first_end + 1, hi) == first_end + 1
+	let header = option(s, m, "header") || (blank_after && !option(s, m, "noheader"))
+	start(mut d, "table", s, m, "")
+	if m.title_hi > m.title_lo {
+		d.out.push_str("<caption>")
+		text(mut d, s[m.title_lo..m.title_hi])
+		d.out.push_str("</caption>")
+	}
+	let n = cells.len()
+	for k in 0..n {
+		let head = header && k < cols
+		if k % cols == 0 {
+			if header && k == 0 { d.out.push_str("<thead>") }
+			if header && k == cols { d.out.push_str("<tbody>") }
+			d.out.push_str("<tr>")
+		}
+		d.out.push_str(if head { "<th>" } else { "<td>" })
+		let (a, b) = cells[k]
+		text(mut d, s[a..b])
+	}
+	d.out.push_str("</table>")
+}
+fn marker(s: [u8], lo: u64, hi: u64) -> (u64, u64) {
+	let i = trim_start(s, lo, hi)
+	if i >= hi { return (0, 0) }
+	let c = s[i]
+	if c == '*' || c == '.' || c == '-' {
+		let j = i
+		while j < hi && s[j] == c { j += 1 }
+		let n = j - i
+		if j < hi && s[j] == ' ' && n < 10 && (c != '-' || n == 1) {
+			let kind: u64 = if c == '*' { 1000 } else if c == '-' { 2000 } else { 3000 }
+			return (kind + n, trim_start(s, j, hi))
+		}
+	}
+	if c == '<' {
+		let j = i + 1
+		while j < hi && ((s[j] >= '0' && s[j] <= '9') || s[j] == '.') { j += 1 }
+		if j > i + 1 && j + 1 < hi && s[j] == '>' && s[j + 1] == ' ' { return (6001, trim_start(s, j + 1, hi)) }
+	}
+	if c >= '0' && c <= '9' {
+		let j = i
+		while j < hi && s[j] >= '0' && s[j] <= '9' { j += 1 }
+		if j + 1 < hi && s[j] == '.' && s[j + 1] == ' ' { return (4001, trim_start(s, j + 1, hi)) }
+	}
+	if c != '/' && c != ':' && c != '|' && c != '[' {
+		let j = std.bytes.find_byte(s, i + 1, hi, ':')
+		while j + 1 < hi {
+			if s[j + 1] == ':' {
+				let k = j + 2
+				while k < hi && s[k] == ':' { k += 1 }
+				if k >= hi || s[k] == ' ' { return (5000 + (k - j), i) }
+				j = k
+			}
+			j = std.bytes.find_byte(s, j + 1, hi, ':')
+		}
+	}
+	(0, 0)
+}
+fn item_end(s: [u8], pos: u64, hi: u64) -> (u64, u64) {
+	let end = eol(s, pos, hi)
+	let p = next_line(s, pos, hi)
+	while p < hi {
+		let q = eol(s, p, hi)
+		if q == p || (q == p + 1 && s[p] == '+') || fence(s, p, q) != 0 { break }
+		if s[p] == '[' && s[q - 1] == ']' { break }
+		if has(s[..q], p, "//") { break }
+		let (code, _) = marker(s, p, q)
+		if code != 0 { break }
+		end = q
+		p = next_line(s, p, hi)
+	}
+	(end, p)
+}
+fn skip_blank(s: [u8], pos: u64, hi: u64) -> u64 {
+	let p = pos
+	while p < hi && eol(s, p, hi) == p { p = next_line(s, p, hi) }
+	p
+}
+fn list(mut d: Doc, s: [u8], m: Meta, pos: u64, hi: u64, mut outer: Vec<u64>, depth: u64) -> u64 {
+	let (code, _) = marker(s, pos, eol(s, pos, hi))
+	let kind = code / 1000
+	let tag = if kind == 5 { "dl" } else if kind >= 3 { "ol" } else { "ul" }
+	title(mut d, s, m)
+	start(mut d, tag, s, m, if kind == 6 { "co" } else { "" })
+	outer.push(code)
+	let p = pos
+	while p < hi {
+		let (c, t) = marker(s, p, eol(s, p, hi))
+		if c != code { break }
+		let after: u64 = 0
+		if kind == 5 {
+			let q = eol(s, p, hi)
+			let colons = code - 5000
+			let sep = t
+			while sep + colons <= q {
+				if s[sep] == ':' && s[sep + 1] == ':' && (sep + colons == q || s[sep + colons] == ' ') { break }
+				sep += 1
+			}
+			d.out.push_str("<dt>")
+			text(mut d, s[t..sep])
+			let v = trim_start(s, sep + colons, q)
+			after = next_line(s, p, hi)
+			if v < q {
+				d.out.push_str("<dd>")
+				let (end, next) = item_end(s, p, hi)
+				text(mut d, s[v..end])
+				after = next
+			} else {
+				let n = skip_blank(s, after, hi)
+				if n < hi {
+					let nq = eol(s, n, hi)
+					let (nc, _) = marker(s, n, nq)
+					if nc == 0 && fence(s, n, nq) == 0 && s[n] != '+' {
+						d.out.push_str("<dd>")
+						let (end, next) = item_end(s, n, hi)
+						text(mut d, s[trim_start(s, n, end)..end])
+						after = next
+					}
+				}
+			}
+		} else {
+			let (end, next) = item_end(s, p, hi)
+			after = next
+			d.out.push_str("<li>")
+			let from = t
+			if has(s[..end], from, "[ ] ") {
+				d.out.push_str("☐ ")
+				from += 4
+			} else if has(s[..end], from, "[x] ") || has(s[..end], from, "[*] ") {
+				d.out.push_str("☑ ")
+				from += 4
+			}
+			text(mut d, s[from..end])
+		}
+		p = after
+		while p < hi {
+			let q = eol(s, p, hi)
+			if q == p + 1 && s[p] == '+' {
+				p = attached(mut d, s, next_line(s, p, hi), hi, depth)
+				continue
+			}
+			let n = skip_blank(s, p, hi)
+			if n >= hi { p = n; break }
+			let nq = eol(s, n, hi)
+			if has(s[..nq], n, "//") && fence(s, n, nq) == 0 { p = next_line(s, n, hi); continue }
+			let (nc, _) = marker(s, n, nq)
+			if nc == 0 { break }
+			p = n
+			if outer.contains(nc) || depth >= MAX_DEPTH { break }
+			p = list(mut d, s, no_meta(), n, hi, mut outer, depth + 1)
+		}
+	}
+	let _ = outer.pop() ?? 0
+	close(mut d, tag)
+	p
+}
+fn attached(mut d: Doc, s: [u8], pos: u64, hi: u64, depth: u64) -> u64 {
+	let m = no_meta()
+	let p = pos
+	while p < hi {
+		let q = eol(s, p, hi)
+		if q == p { return p }
+		if s[p] == '[' && s[q - 1] == ']' && q - p >= 2 {
+			meta_line(s, p, q, mut m)
+		} else if s[p] == '.' && q > p + 1 && s[p + 1] != '.' && s[p + 1] != ' ' {
+			m.title_lo = p + 1
+			m.title_hi = q
+		} else {
+			return block(mut d, s, m, p, q, hi, depth + 1)
+		}
+		p = next_line(s, p, hi)
+	}
+	p
+}
+fn paragraph_end(s: [u8], pos: u64, hi: u64) -> (u64, u64) {
+	let end = eol(s, pos, hi)
+	let p = next_line(s, pos, hi)
+	while p < hi {
+		let q = eol(s, p, hi)
+		if q == p || fence(s, p, q) != 0 { break }
+		if s[p] == '[' && s[q - 1] == ']' { break }
+		if q == p + 1 && s[p] == '+' { break }
+		if has(s[..q], p, "//") { break }
+		end = q
+		p = next_line(s, p, hi)
+	}
+	(end, p)
+}
+fn block(mut d: Doc, s: [u8], m: Meta, lo: u64, e: u64, hi: u64, depth: u64) -> u64 {
+	if depth > MAX_DEPTH {
+		escape(mut d.out, s[lo..hi])
+		return hi
+	}
+	let kind = fence(s, lo, e)
+	if kind != 0 { return delimited(mut d, s, m, kind, lo, e, hi, depth) }
+	let (level, t) = heading(s, lo, e)
+	if level > 0 {
+		section(mut d, s, m, level, t, e)
+		return next_line(s, lo, hi)
+	}
+	let c = s[lo]
+	let n = e - lo
+	if n >= 3 && (c == '\'' || c == '<') {
+		if is(s[lo..e], "'''") {
+			d.out.push_str("<hr>")
+			return next_line(s, lo, hi)
+		}
+		if is(s[lo..e], "<<<") {
+			d.out.push_str("<div style=break-after:page></div>")
+			return next_line(s, lo, hi)
+		}
+	}
+	if c == 'i' && has(s[..e], lo, "image::") && s[e - 1] == ']' {
+		let l = std.bytes.find_byte(s, lo + 7, e, '[')
+		if l < e {
+			start(mut d, "figure", s, m, "")
+			image(mut d, s[lo + 7..l], s[l + 1..e - 1])
+			if m.title_hi > m.title_lo {
+				d.out.push_str("<figcaption>")
+				text(mut d, s[m.title_lo..m.title_hi])
+				d.out.push_str("</figcaption>")
+			}
+			d.out.push_str("</figure>")
+			return next_line(s, lo, hi)
+		}
+	}
+	let (code, _) = marker(s, lo, e)
+	if code != 0 {
+		let outer: Vec<u64> = []
+		return list(mut d, s, m, lo, hi, mut outer, depth)
+	}
+	let (end, next) = paragraph_end(s, lo, hi)
+	let (a, b) = style(s, m)
+	let name = s[a..b]
+	if !name.is_empty() {
+		if is(name, "source") {
+			let (x, y) = field(s, m, 1)
+			listing(mut d, s, m, lo, end, x, y)
+			return next
+		}
+		if is(name, "literal") || is(name, "listing") {
+			listing(mut d, s, m, lo, end, 0, 0)
+			return next
+		}
+		if is(name, "pass") {
+			raw(mut d, s[lo..end])
+			return next
+		}
+		if is(name, "quote") {
+			title(mut d, s, m)
+			start(mut d, "blockquote", s, m, "")
+			text(mut d, s[lo..end])
+			attribution(mut d, s, m)
+			d.out.push_str("</blockquote>")
+			return next
+		}
+		let (class, label) = admonition_label(name)
+		if !class.is_empty() {
+			admonition_open(mut d, s, m, class, label)
+			text(mut d, s[lo..end])
+			d.out.push_str("</aside>")
+			return next
+		}
+	}
+	if c == ' ' || c == '\t' {
+		listing(mut d, s, m, lo, end, 0, 0)
+		return next
+	}
+	let colon = std.bytes.find_byte(s, lo, e, ':')
+	if colon < e && colon - lo <= 9 && at(s, colon + 1) == ' ' {
+		let (class, label) = admonition_label(s[lo..colon])
+		if !class.is_empty() {
+			admonition_open(mut d, s, m, class, label)
+			text(mut d, s[trim_start(s, colon + 1, end)..end])
+			d.out.push_str("</aside>")
+			return next
+		}
+	}
+	title(mut d, s, m)
+	start(mut d, "p", s, m, "")
+	text(mut d, s[lo..end])
+	d.p_end = d.out.len()
+	next
+}
+fn blocks(mut d: Doc, s: [u8], lo: u64, hi: u64, depth: u64) {
+	let m = no_meta()
+	let p = lo
+	while p < hi {
+		let q = eol(s, p, hi)
+		if q == p {
+			p = next_line(s, p, hi)
+			continue
+		}
+		let c = s[p]
+		if c == '/' && has(s[..q], p, "//") && fence(s, p, q) == 0 {
+			p = next_line(s, p, hi)
+		} else if c == ':' && attr_entry(mut d, s[p..q]) {
+			p = next_line(s, p, hi)
+		} else if c == '[' && q - p >= 2 && s[q - 1] == ']' {
+			meta_line(s, p, q, mut m)
+			p = next_line(s, p, hi)
+		} else if c == '.' && q > p + 1 && s[p + 1] != '.' && s[p + 1] != ' ' {
+			m.title_lo = p + 1
+			m.title_hi = q
+			p = next_line(s, p, hi)
+		} else {
+			p = block(mut d, s, m, p, q, hi, depth)
+			m = no_meta()
+		}
+	}
+}
+const STYLE: str = "<style>body{max-width:46em;margin:auto;padding:1em;font:1em/1.6 system-ui,sans-serif}pre{overflow:auto;padding:1em;background:#8881}code{font-family:ui-monospace,monospace}table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3em .6em;text-align:left}aside,blockquote{margin:1em 0;padding:.1em 1em;border-left:4px solid #8886}img{max-width:100%}.title{font-style:italic}.s{margin-left:1em}</style>"
+fn header(mut d: Doc, s: [u8], mut name: std.bytes.Bytes) -> u64 {
+	let p: u64 = 0
+	let n = s.len()
+	while p < n {
+		let q = eol(s, p, n)
+		if q == p {
+			p = next_line(s, p, n)
+		} else if fence(s, p, q) == '/' {
+			let (_, after) = fence_end(s, p, q, next_line(s, p, n), n)
+			p = after
+		} else if has(s[..q], p, "//") || attr_entry(mut d, s[p..q]) {
+			p = next_line(s, p, n)
+		} else {
+			break
+		}
+	}
+	if !has(s, p, "= ") { return p }
+	let q = eol(s, p, n)
+	let t = trim_start(s, p + 1, q)
+	text(mut d, s[t..q])
+	name.push_bytes(d.out.view_of())
+	d.out.clear()
+	d.refs.clear()
+	d.attrs.insert(std.bytes.of_str("doctitle"), s[t..q].to_vec())
+	p = next_line(s, p, n)
+	let lines: u64 = 0
+	while p < n {
+		let e = eol(s, p, n)
+		if e == p { break }
+		if attr_entry(mut d, s[p..e]) || has(s[..e], p, "//") {
+			p = next_line(s, p, n)
+			continue
+		}
+		if lines == 0 {
+			let lt = std.bytes.find_byte(s, p, e, '<')
+			d.attrs.insert(std.bytes.of_str("author"), s[p..trim_end(s, p, lt)].to_vec())
+		} else if lines == 1 {
+			d.attrs.insert(std.bytes.of_str("revision"), s[p..e].to_vec())
+		}
+		lines += 1
+		p = next_line(s, p, n)
+	}
+	p
+}
+fn splice(mut page: std.bytes.Bytes, d: Doc) {
+	let from: u64 = 0
+	for i in 0..d.refs.len() {
+		let at = d.refs[i].at
+		if at < from || at > d.out.len() { continue }
+		page.push_bytes(d.out.view_range(from, at))
+		from = at
+		if d.titles.get_view(d.refs[i].id) is .Some(t) && t.len() <= MAX_LABEL {
+			page.push_bytes(t.view_of())
+		} else {
+			page.push_byte('[')
+			escape(mut page, d.refs[i].id)
+			page.push_byte(']')
+		}
+	}
+	page.push_bytes(d.out.view_range(from, d.out.len()))
+}
+pub fn convert(input: [u8], standalone: bool) -> std.bytes.Bytes {
+	let clean: Vec<u8> = []
+	let s: [u8] = input
+	if find(input, 0, '\r') < input.len() {
+		clean.reserve(input.len())
+		for i in 0..input.len() {
+			if input[i] != '\r' { clean.push(input[i]) }
+		}
+		s = clean
+	}
+	if has(s, 0, "\u{feff}") { s = s[3..] }
+	let d = Doc {
+		out: std.bytes.Bytes.with_capacity(s.len() + s.len() / 2 + 64),
+		toc: std.bytes.Bytes.new(),
+		notes: std.bytes.Bytes.new(),
+		attrs: Map.new(),
+		titles: Map.new(),
+		seen: Map.new(),
+		refs: [],
+		footnotes: 0,
+		in_note: false,
+		p_end: std.u64.MAX,
+		budget: MAX_EXPANDED,
+	}
+	let name: std.bytes.Bytes = std.bytes.Bytes.new()
+	let body = header(mut d, s, mut name)
+	blocks(mut d, s, body, s.len(), 0)
+	let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.out.len() + d.toc.len() + d.notes.len() + 1024)
+	if standalone {
+		page.push_str("<!DOCTYPE html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>")
+		let t = name.view_of()
+		let i: u64 = 0
+		while i < t.len() {
+			if t[i] == '<' {
+				i = find(t, i, '>') + 1
+			} else {
+				page.push_byte(t[i])
+				i += 1
+			}
+		}
+		page.push_str("</title>")
+		page.push_str(STYLE)
+		if !name.is_empty() {
+			page.push_str("<h1>")
+			page.push_bytes(name.view_of())
+			page.push_str("</h1>")
+		}
+	}
+	if !d.toc.is_empty() {
+		page.push_str("<nav><ul>")
+		page.push_bytes(d.toc.view_of())
+		page.push_str("</ul></nav>")
+	}
+	splice(mut page, d)
+	if !d.notes.is_empty() {
+		page.push_str("<hr>")
+		page.push_bytes(d.notes.view_of())
+	}
+	page
+}
+const USAGE: str = "usage: adoc [-f] [input.adoc [output.html]]\n  -f  fragment only (no page shell or stylesheet)\n"
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+	let standalone = true
+	let files: Vec<str> = []
+	for a in args {
+		if a == "-f" {
+			standalone = false
+		} else if a == "-h" || a == "--help" {
+			std.sys.Stdio.write_out(USAGE)?
+			return 0
+		} else if a.len() > 1 && a.starts_with("-") {
+			std.sys.Stdio.eprintln(USAGE)
+			return 2
+		} else {
+			files.push(a.clone())
+		}
+	}
+	if files.len() > 2 {
+		std.sys.Stdio.eprintln(USAGE)
+		return 2
+	}
+	let page: std.bytes.Bytes = std.bytes.Bytes.new()
+	if files.len() == 0 || files[0] == "-" {
+		let input = std.sys.Stdio.read_all_bytes(1_073_741_824)?
+		page = convert(input.view_of(), standalone)
+	} else {
+		let input = std.sys.Fs.read(files[0])?
+		page = convert(input, standalone)
+	}
+	if files.len() == 2 {
+		std.sys.Fs.write(files[1], std.bytes.Bytes.into_vec(move page))?
+	} else {
+		std.sys.Stdio.write_out(page.view_of())?
+	}
+	0
+}
+pub fn main() -> u8 {
+	provide { std.sys.Host } {
+		run(std.os.args()) catch {
+			e => {
+				std.sys.Stdio.eprintln("adoc: $e")
+				1
+			}
+		}
+	}
+}
