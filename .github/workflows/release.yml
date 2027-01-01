@@ -64,3 +64,58 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" adoc-*.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+
+  # Installs third-party packages, so it gets no write access.
+  benchmark:
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+      - name: Install converters
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y hyperfine
+          sh bench/install.sh "$RUNNER_TEMP/tools"
+      - name: Measure the released binary
+        run: |
+          tar -xzf "adoc-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+          python3 bench/bench.py run \
+            --adoc "adoc-$GITHUB_REF_NAME-linux-x86_64/adoc" \
+            --tools "$RUNNER_TEMP/tools" \
+            --release "$GITHUB_REF_NAME" \
+            --out "$RUNNER_TEMP/benchmarks.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks
+          path: ${{ runner.temp }}/benchmarks.md
+          if-no-files-found: error
+
+  readme:
+    needs: benchmark
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: readme-benchmarks
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmarks
+          path: ${{ runner.temp }}
+      - name: Update README
+        run: |
+          python3 bench/bench.py splice "$RUNNER_TEMP/benchmarks.md"
+          git diff --quiet README.md && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update benchmarks for $GITHUB_REF_NAME" README.md
+          git pull --rebase
+          git push
