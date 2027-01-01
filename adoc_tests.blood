@@ -1,0 +1,39 @@
+namespace adoc
+
+fn renders(src: str, want: str) -> bool {
+    let page = convert(std.bytes.of_str(src), false)
+    is(page.view_of(), want)
+}
+
+test "inline formatting" {
+    assert renders("*b* _e_ `c`", "<p><strong>b</strong> <em>e</em> <code>c</code>")
+}
+
+test "special characters are escaped" {
+    assert renders("a < b & c > d", "<p>a &lt; b &amp; c &gt; d")
+}
+
+test "script urls are neutralised" {
+    assert renders("link:javascript:alert(1)[x]", "<p><a href=\"#\">x</a>")
+    assert renders("link:JavaScript:alert(1)[x]", "<p><a href=\"#\">x</a>")
+}
+
+test "section ids are unique" {
+    assert renders("== A\n== A", "<h2 id=\"_a\">A</h2><h2 id=\"_a_2\">A</h2>")
+}
+
+test "source block with callout" {
+    assert renders("[source,c]\n----\na < b <1>\n----", "<pre><code class=\"language-c\">a &lt; b <b class=co>1</b></code></pre>")
+}
+
+test "nested list" {
+    assert renders("* a\n** b", "<ul><li>a<ul><li>b</ul></ul>")
+}
+
+test "table with header" {
+    assert renders("[%header]\n|===\n|A|B\n|1|2\n|===", "<table><thead><tr><th>A<th>B<tbody><tr><td>1<td>2</table>")
+}
+
+test "admonition" {
+    assert renders("NOTE: hi", "<aside class=\"note\"><b>Note</b>hi</aside>")
+}
