@@ -1,0 +1,23 @@
+= Hello, adoc
+Jane Doe
+:toc:
+
+== Features
+
+Text can be *bold*, _italic_ or `monospace`.
+
+NOTE: This page was generated from AsciiDoc.
+
+=== A table
+
+[%header]
+|===
+|Name |Value
+|one  |1
+|===
+
+[source,sh]
+----
+adoc input.adoc output.html <1>
+----
+<1> Convert a file.
