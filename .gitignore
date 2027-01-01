@@ -1,0 +1,4 @@
+.blood/
+/adoc
+*.o
+*.exe
