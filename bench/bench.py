@@ -76,7 +76,8 @@ def output_of(cmd, env=None):
 def converters(adoc, tools):
     """Each command converts {src} to body-only HTML in the file {out}.
 
-    Output goes to a file because the Asciidoctor.js CLI truncates large output
+    adoc reads standard input and writes standard output; the others are given
+    file names. Output goes to a file because the Asciidoctor.js CLI truncates large output
     when it is piped.
     """
     gem = one("ruby/gems/asciidoctor-*", tools)
@@ -89,7 +90,8 @@ def converters(adoc, tools):
         {
             "name": "adoc",
             "runtime": "native",
-            "cmd": [str(adoc), "-f", "{src}", "{out}"],
+            "cmd": [str(adoc)],
+            "stdio": True,
             "size": size_of(adoc),
         },
         {
@@ -130,10 +132,19 @@ def command_line(tool, source, out):
     return shlex.join([*prefix, *cmd])
 
 
+def convert_once(tool, source, out):
+    cmd = shlex.split(command_line(tool, source, out))
+    if not tool.get("stdio"):
+        return subprocess.run(cmd, capture_output=True, text=True)
+    with source.open("rb") as src, out.open("wb") as dst:
+        return subprocess.run(cmd, stdin=src, stdout=dst, stderr=subprocess.PIPE, text=True)
+
+
 def median_seconds(tools, source, runs, work):
     report = work / "hyperfine.json"
     subprocess.run(
-        ["hyperfine", "--shell=none", "--warmup=3", f"--runs={runs}", f"--export-json={report}"]
+        ["hyperfine", "--shell=none", "--warmup=3", f"--runs={runs}", f"--export-json={report}",
+         f"--input={source}", f"--output={work / 'stdout.html'}"]
         + [command_line(t, source, work / "out.html") for t in tools],
         check=True,
     )
@@ -174,9 +185,7 @@ def run(args):
         for tool in tools:
             out = work / "check.html"
             out.unlink(missing_ok=True)
-            done = subprocess.run(
-                shlex.split(command_line(tool, large, out)), capture_output=True, text=True
-            )
+            done = convert_once(tool, large, out)
             if done.returncode or done.stderr:
                 sys.exit(f"{tool['name']} reported a problem:\n{done.stderr[:2000]}")
             html = out.read_text()
