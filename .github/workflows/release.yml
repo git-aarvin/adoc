@@ -79,7 +79,7 @@ jobs:
       - name: Install converters
         run: |
           sudo apt-get update
-          sudo apt-get install -y hyperfine
+          sudo apt-get install -y hyperfine time
           sh bench/install.sh "$RUNNER_TEMP/tools"
       - name: Measure the released binary
         run: |
