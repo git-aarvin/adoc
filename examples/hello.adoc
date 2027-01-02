@@ -18,6 +18,6 @@ NOTE: This page was generated from AsciiDoc.
 
 [source,sh]
 ----
-adoc input.adoc output.html <1>
+adoc < input.adoc > output.html <1>
 ----
-<1> Convert a file.
+<1> Convert a document.
