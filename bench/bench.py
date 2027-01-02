@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare adoc's size and speed with other converters and write the README section.
+"""Compare adoc's size, speed and memory use with other converters and write the README section.
 
     bench.py run --adoc ./adoc --tools DIR --release v1.2.3 --out section.md
     bench.py splice section.md [README.md]
@@ -9,6 +9,8 @@ import json
 import os
 import platform
 import shlex
+import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -151,6 +153,26 @@ def median_seconds(tools, source, runs, work):
     return [r["median"] for r in json.loads(report.read_text())["results"]]
 
 
+def median_peak_bytes(tool, source, runs, work):
+    """Median peak resident set size of one conversion, as reported by GNU time.
+
+    os.wait4 would not do: on Linux a child's peak includes what it inherited from
+    its parent before exec, and this Python process is bigger than adoc.
+    """
+    gnu_time = shutil.which("time")
+    if not gnu_time:
+        sys.exit("GNU time is required to measure memory (apt-get install time)")
+    report = work / "time.txt"
+    peaks = []
+    for _ in range(runs):
+        timed = {**tool, "cmd": [gnu_time, "-f", "%M", "-o", str(report), *tool["cmd"]]}
+        done = convert_once(timed, source, work / "out.html")
+        if done.returncode:
+            sys.exit(f"{tool['name']} failed while measuring memory:\n{done.stderr[:2000]}")
+        peaks.append(int(report.read_text()) * 1024)  # %M is in KiB
+    return statistics.median(peaks)
+
+
 def fmt_size(n):
     return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{n / 1e3:.0f} kB"
 
@@ -198,24 +220,29 @@ def run(args):
 
         small_times = median_seconds(tools, small, SMALL_RUNS, work)
         large_times = median_seconds(tools, large, LARGE_RUNS, work)
+        small_peaks = [median_peak_bytes(t, small, SMALL_RUNS, work) for t in tools]
+        large_peaks = [median_peak_bytes(t, large, LARGE_RUNS, work) for t in tools]
         small_kb = small.stat().st_size / 1e3
         large_kb = large.stat().st_size / 1e3
 
     today = datetime.now(timezone.utc).date().isoformat()
     lines = [
-        f"| Converter | Runs on | Installed size | {small_kb:.1f} kB file | {large_kb:.0f} kB file |",
-        "| --- | --- | ---: | ---: | ---: |",
+        f"| Converter | Runs on | Installed size | {small_kb:.1f} kB file | {large_kb:.0f} kB file "
+        f"| {small_kb:.1f} kB peak memory | {large_kb:.0f} kB peak memory |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for tool, s, l in zip(tools, small_times, large_times):
+    for tool, s, l, sm, lm in zip(tools, small_times, large_times, small_peaks, large_peaks):
         lines.append(
             f"| {tool['name']} | {tool['runtime']} | {fmt_size(tool['size'])} "
-            f"| {fmt_time(s)} | {fmt_time(l)} |"
+            f"| {fmt_time(s)} | {fmt_time(l)} | {fmt_size(sm)} | {fmt_size(lm)} |"
         )
     lines += [
         "",
         f"Measured for {args.release} on {today} on {platform.system()} {platform.machine()} "
         f"({cpu_name()}). Times are median wall-clock time for one body-only conversion, "
         f"including process startup ({SMALL_RUNS} runs for the small file, {LARGE_RUNS} for the large). "
+        "Peak memory is the median maximum resident set size of the whole process, runtime "
+        "included, over the same number of runs. "
         "Sizes cover the converter and its library dependencies, **not** Ruby, Node.js, Python "
         "or system libraries. The converters do not support the same features: adoc implements "
         "a subset of AsciiDoc, and the benchmark uses only syntax that all of them accept. "
