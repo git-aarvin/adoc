@@ -1324,8 +1324,7 @@ fn blocks(mut d: Doc, s: [u8], lo: u64, hi: u64, depth: u64) {
 		}
 	}
 }
-const STYLE: str = "<style>body{max-width:46em;margin:auto;padding:1em;font:1em/1.6 system-ui,sans-serif}pre{overflow:auto;padding:1em;background:#8881}code{font-family:ui-monospace,monospace}table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3em .6em;text-align:left}aside,blockquote{margin:1em 0;padding:.1em 1em;border-left:4px solid #8886}img{max-width:100%}.title{font-style:italic}.s{margin-left:1em}</style>"
-fn header(mut d: Doc, s: [u8], mut name: std.bytes.Bytes) -> u64 {
+fn header(mut d: Doc, s: [u8]) -> u64 {
 	let p: u64 = 0
 	let n = s.len()
 	while p < n {
@@ -1344,8 +1343,8 @@ fn header(mut d: Doc, s: [u8], mut name: std.bytes.Bytes) -> u64 {
 	if !has(s, p, "= ") { return p }
 	let q = eol(s, p, n)
 	let t = trim_start(s, p + 1, q)
+	// The title is not emitted, but its footnotes and anchors still count.
 	text(mut d, s[t..q])
-	name.push_bytes(d.out.view_of())
 	d.out.clear()
 	d.refs.clear()
 	d.attrs.insert(std.bytes.of_str("doctitle"), s[t..q].to_vec())
@@ -1386,7 +1385,7 @@ fn splice(mut page: std.bytes.Bytes, d: Doc) {
 	}
 	page.push_bytes(d.out.view_range(from, d.out.len()))
 }
-pub fn convert(input: [u8], standalone: bool) -> std.bytes.Bytes {
+pub fn convert(input: [u8]) -> std.bytes.Bytes {
 	let clean: Vec<u8> = []
 	let s: [u8] = input
 	if find(input, 0, '\r') < input.len() {
@@ -1410,30 +1409,9 @@ pub fn convert(input: [u8], standalone: bool) -> std.bytes.Bytes {
 		p_end: std.u64.MAX,
 		budget: MAX_EXPANDED,
 	}
-	let name: std.bytes.Bytes = std.bytes.Bytes.new()
-	let body = header(mut d, s, mut name)
+	let body = header(mut d, s)
 	blocks(mut d, s, body, s.len(), 0)
 	let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.out.len() + d.toc.len() + d.notes.len() + 1024)
-	if standalone {
-		page.push_str("<!DOCTYPE html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>")
-		let t = name.view_of()
-		let i: u64 = 0
-		while i < t.len() {
-			if t[i] == '<' {
-				i = find(t, i, '>') + 1
-			} else {
-				page.push_byte(t[i])
-				i += 1
-			}
-		}
-		page.push_str("</title>")
-		page.push_str(STYLE)
-		if !name.is_empty() {
-			page.push_str("<h1>")
-			page.push_bytes(name.view_of())
-			page.push_str("</h1>")
-		}
-	}
 	if !d.toc.is_empty() {
 		page.push_str("<nav><ul>")
 		page.push_bytes(d.toc.view_of())
@@ -1446,45 +1424,15 @@ pub fn convert(input: [u8], standalone: bool) -> std.bytes.Bytes {
 	}
 	page
 }
-const USAGE: str = "usage: adoc [-f] [input.adoc [output.html]]\n  -f  fragment only (no page shell or stylesheet)\n"
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-	let standalone = true
-	let files: Vec<str> = []
-	for a in args {
-		if a == "-f" {
-			standalone = false
-		} else if a == "-h" || a == "--help" {
-			std.sys.Stdio.write_out(USAGE)?
-			return 0
-		} else if a.len() > 1 && a.starts_with("-") {
-			std.sys.Stdio.eprintln(USAGE)
-			return 2
-		} else {
-			files.push(a.clone())
-		}
-	}
-	if files.len() > 2 {
-		std.sys.Stdio.eprintln(USAGE)
-		return 2
-	}
-	let page: std.bytes.Bytes = std.bytes.Bytes.new()
-	if files.len() == 0 || files[0] == "-" {
-		let input = std.sys.Stdio.read_all_bytes(1_073_741_824)?
-		page = convert(input.view_of(), standalone)
-	} else {
-		let input = std.sys.Fs.read(files[0])?
-		page = convert(input, standalone)
-	}
-	if files.len() == 2 {
-		std.sys.Fs.write(files[1], std.bytes.Bytes.into_vec(move page))?
-	} else {
-		std.sys.Stdio.write_out(page.view_of())?
-	}
+fn run() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+	let input = std.sys.Stdio.read_all_bytes(1_073_741_824)?
+	let html = convert(input.view_of())
+	std.sys.Stdio.write_out(html.view_of())?
 	0
 }
 pub fn main() -> u8 {
 	provide { std.sys.Host } {
-		run(std.os.args()) catch {
+		run() catch {
 			e => {
 				std.sys.Stdio.eprintln("adoc: $e")
 				1

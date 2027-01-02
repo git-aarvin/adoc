@@ -1,6 +1,6 @@
 # adoc
 
-A single-file AsciiDoc to HTML converter written in [Blood](https://github.com/anomalyco/blood). It implements a subset of AsciiDoc.
+A single-file AsciiDoc to HTML fragment converter written in [Blood](https://github.com/anomalyco/blood). It implements a subset of AsciiDoc.
 
 ## Install
 
@@ -31,27 +31,25 @@ blood build adoc.main -o adoc --release
 ## Usage
 
 ```
-usage: adoc [-f] [input.adoc [output.html]]
-  -f  fragment only (no page shell or stylesheet)
+adoc < input.adoc > output.html
 ```
 
-With no input file, or with `-`, it reads standard input. With no output file, it writes to standard output.
+It reads AsciiDoc from standard input and writes an HTML fragment to standard output: no page shell, stylesheet or document title heading. It takes no options or file arguments.
 
 ```sh
-./adoc examples/hello.adoc hello.html
-./adoc -f < notes.adoc
+./adoc < examples/hello.adoc > hello.html
 ```
 
 ## As a library
 
 ```sh
-blood pkg add github:git-aarvin/adoc@v0.1.0 --caps Env,Fs,Stdio
+blood pkg add github:git-aarvin/adoc@v0.2.0 --caps Stdio
 ```
 
-The capabilities are needed by the bundled command-line `main`.
+The capability is needed by the bundled command-line `main`.
 
 ```blood
-let page = adoc.convert(std.bytes.of_str("*hi*"), false) // true for a full page
+let html = adoc.convert(std.bytes.of_str("*hi*"))
 ```
 
 ## Supported syntax

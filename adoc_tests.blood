@@ -1,7 +1,7 @@
 namespace adoc
 
 fn renders(src: str, want: str) -> bool {
-    let page = convert(std.bytes.of_str(src), false)
+    let page = convert(std.bytes.of_str(src))
     is(page.view_of(), want)
 }
 
@@ -36,4 +36,8 @@ test "table with header" {
 
 test "admonition" {
     assert renders("NOTE: hi", "<aside class=\"note\"><b>Note</b>hi</aside>")
+}
+
+test "output is a fragment without the document title" {
+    assert renders("= Title\n\nhi", "<p>hi")
 }

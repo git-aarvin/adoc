@@ -1,7 +1,7 @@
 Package {
     name: "adoc"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "adoc.main"
     toolchain: "0.0.30"
-    caps: [.Fs, .Stdio, .Env]
+    caps: [.Stdio]
 }
