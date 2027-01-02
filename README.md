@@ -11,13 +11,13 @@ Prebuilt binaries for Linux (x86-64, arm64) and macOS (arm64) are on the [releas
 <!-- benchmarks:start -->
 | Converter | Runs on | Installed size | 0.4 kB file | 161 kB file |
 | --- | --- | ---: | ---: | ---: |
-| adoc | native | 283 kB | 0.9 ms | 2.5 ms |
-| Asciidork 0.39.0 | native | 8.2 MB | 1.5 ms | 15.0 ms |
-| Asciidoctor 2.0.20 | Ruby 3.2.3 | 787 kB | 91.8 ms | 282 ms |
-| Asciidoctor.js 4.4.0 | Node.js 22.24.0 | 3.8 MB | 89.1 ms | 481 ms |
-| AsciiDoc.py 10.2.1 | Python 3.12.3 | 859 kB | 82.0 ms | 3.05 s |
+| adoc | native | 240 kB | 0.5 ms | 1.7 ms |
+| Asciidork 0.39.0 | native | 8.2 MB | 1.2 ms | 20.0 ms |
+| Asciidoctor 2.0.26 | Ruby 3.2.3 | 1.1 MB | 80.6 ms | 246 ms |
+| Asciidoctor.js 4.4.0 | Node.js 22.23.5 | 3.8 MB | 74.6 ms | 242 ms |
+| AsciiDoc.py 10.2.1 | Python 3.12.3 | 859 kB | 71.9 ms | 2.44 s |
 
-Measured for v0.1.0 on 2027-01-01 on Linux x86_64 (Intel(R) Xeon(R) Processor @ 2.10GHz). Times are median wall-clock time for one body-only conversion, including process startup (50 runs for the small file, 10 for the large). Sizes cover the converter and its library dependencies, **not** Ruby, Node.js, Python or system libraries. The converters do not support the same features: adoc implements a subset of AsciiDoc, and the benchmark uses only syntax that all of them accept. Reproduce with [`bench/`](bench/).
+Measured for v0.2.0 on 2027-01-02 on Linux x86_64 (Intel(R) Xeon(R) 6975P-C). Times are median wall-clock time for one body-only conversion, including process startup (50 runs for the small file, 10 for the large). Sizes cover the converter and its library dependencies, **not** Ruby, Node.js, Python or system libraries. The converters do not support the same features: adoc implements a subset of AsciiDoc, and the benchmark uses only syntax that all of them accept. Reproduce with [`bench/`](bench/).
 <!-- benchmarks:end -->
 
 ## Build
